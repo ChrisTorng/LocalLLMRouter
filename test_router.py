@@ -50,17 +50,19 @@ class Backend(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif mode in ("role-then-crash", "content-then-crash", "tool-then-crash", "stream-ok"):
+        elif mode in ("role-then-crash", "content-then-crash", "tool-then-crash", "stream-ok", "stream-usage"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
-            if mode in ("content-then-crash", "stream-ok"):
+            if mode in ("content-then-crash", "stream-ok", "stream-usage"):
                 self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
             if mode == "tool-then-crash":
                 self.wfile.write(b'data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}\n\n')
-            if mode == "stream-ok":
+            if mode == "stream-usage" and payload.get("stream_options", {}).get("include_usage"):
+                self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":31,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":5}}}\n\n')
+            if mode in ("stream-ok","stream-usage"):
                 self.wfile.write(b'data: [DONE]\n\n')
             self.wfile.flush()
             self.close_connection = True

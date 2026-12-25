@@ -31,6 +31,7 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+from router_monitor import Telemetry, ResponseMetrics, snapshot, render
 
 LOG = logging.getLogger("local-llm-router")
 MAX_REQUEST = 32 * 1024 * 1024
@@ -100,6 +101,14 @@ class Config:
                     raise ValueError("legacy models require a legacy adapter and legacy_model")
             else:
                 argv(m["command"])
+            cache = m.get("monitor_cache", {})
+            if not isinstance(cache, dict) or set(cache) - {"ram_mib", "prefix_entries", "disk_path", "disk_mib"}:
+                raise ValueError("invalid monitor_cache fields")
+            for key in ("ram_mib", "prefix_entries", "disk_mib"):
+                if key in cache and (type(cache[key]) is not int or cache[key] < 0):
+                    raise ValueError("monitor cache capacities must be nonnegative integers")
+            if "disk_path" in cache and not isinstance(cache["disk_path"], str):
+                raise ValueError("monitor disk cache path must be a string")
             self.models[ident] = m
             for alias in m.get("aliases", []):
                 if alias in self.aliases:
@@ -411,6 +420,9 @@ class Controller:
         self.selection_record = cfg.state_dir / "selection.json"
         self.recovery_record = cfg.state_dir / "suspend.json"
         self.children = {}
+        self.telemetry = Telemetry(cfg.state_dir)
+        self.transition_reason = "manual / recovery"
+        self._switching = False
         self.lock_path = cfg.state_dir / "router.lock"
         self.legacy = cfg.raw.get("legacy")
         self.legacy_module = None
@@ -423,9 +435,12 @@ class Controller:
             self.legacy_module = module
 
     @contextlib.contextmanager
-    def exclusive(self):
+    def exclusive(self, wait=True):
         with self.lock_path.open("a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError as exc:
+                raise Blocked("model busy; wait for the current request") from exc
             yield
 
     def selected(self):
@@ -484,9 +499,12 @@ class Controller:
         if ident not in self.cfg.models and ident not in self.cfg.profiles:
             raise ValueError("unknown manual model or Auto profile")
         self.verify_known_active()
+        previous = self.selected()
         if preload:
             self.activate(self.cfg.profiles[ident][0] if ident in self.cfg.profiles else ident)
         safe_write(self.selection_record, {"selected": ident, "generation": time.time_ns()})
+        if previous != ident:
+            self.telemetry.event("selection", previous, ident, "manual")
 
     def suspend(self):
         # Caller holds exclusive() throughout. Prefer established host recovery,
@@ -622,6 +640,12 @@ class Controller:
             yield
 
     def unload(self):
+        old = self.active()
+        self._unload()
+        if old is not None and not self._switching:
+            self.telemetry.event("unload", old, None, self.transition_reason)
+
+    def _unload(self):
         state = self.process_state()
         if state:
             ident = state["identity"]
@@ -660,8 +684,21 @@ class Controller:
             return False
 
     def activate(self, ident):
+        old = self.active()
+        self._switching = True
+        try:
+            self._activate(ident, old)
+        except (Blocked, Retryable):
+            self.telemetry.event("switch failed", old, ident, self.transition_reason)
+            raise
+        finally:
+            self._switching = False
+        if old != ident:
+            self.telemetry.event("switch", old, ident, self.transition_reason)
+
+    def _activate(self, ident, old):
         m = self.cfg.models[ident]
-        if self.active() == ident and self.healthy(m):
+        if old == ident and self.healthy(m):
             return
         if m["driver"] == "legacy":
             if m.get("preflight"):
@@ -778,6 +815,7 @@ class App:
         self.config = config
         self.controller = controller or Controller(config)
         self.planner = Planner(config)
+        self.telemetry = Telemetry(config.state_dir)
         self.lock = threading.Lock()
 
 
@@ -819,6 +857,24 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.error(404, "unknown endpoint")
 
+    @contextlib.contextmanager
+    def monitored(self, payload, requested):
+        estimated, images, tools = prompt_features(payload)
+        budget = payload.get("max_completion_tokens", payload.get("max_tokens"))
+        self.monitor_features = estimated, images, tools
+        known = self.app.config
+        safe_requested = requested if requested in known.models or requested in known.aliases or requested in known.profiles or requested in ("selected","current") else "unknown model"
+        self.app.telemetry.start(dict(requested=safe_requested, estimated_input=estimated,
+                                      images=images, tools=tools,
+                                      output_budget=budget if type(budget) is int else None))
+        self.monitor_outcome = "failed"
+        try:
+            yield
+        finally:
+            self.app.telemetry.finish(self.monitor_outcome)
+            if isinstance(self.app.controller, Controller):
+                self.app.controller.transition_reason = "manual / recovery"
+
     def do_POST(self):
         self.committed = False
         path = self.path.split("?", 1)[0]
@@ -845,7 +901,7 @@ class Handler(BaseHTTPRequestHandler):
         requested = payload["model"]
         app = self.app
         try:
-            with app.lock, app.controller.exclusive():
+            with app.lock, app.controller.exclusive(), self.monitored(payload, requested):
                 if isinstance(app.controller, Controller):
                     app.controller.ensure_resumed()
                 if requested == "selected" and app.config.selected_profile:
@@ -857,21 +913,39 @@ class Handler(BaseHTTPRequestHandler):
                 resident = app.controller.active() if requested == "current" and app.config.current_profile else None
                 candidates, key = app.planner.plan(requested, payload, session, reset, resident)
                 failure = None
-                for ident in candidates:
+                estimated, images, uses_tools = self.monitor_features
+                for attempt, ident in enumerate(candidates, 1):
                     try:
                         model = app.config.models[ident]
                         # Validate normalization before changing any model.
                         body = normalize(payload, model)
+                        budget = payload.get("max_completion_tokens", payload.get("max_tokens")) or model["default_output"]
+                        app.telemetry.update(state="loading / routing", model=ident, attempt=attempt,
+                            estimated_input=estimated + images * model["image_tokens"], output_budget=budget if type(budget) is int and budget > 0 else None,
+                            context=model["context"], output_chars=0, input=None, output=None,
+                            cached_tokens=None, pp=None, tg=None, ttft=None, observed_tg=None, observed_pp=None, metric_source=None, chars_per_second=None)
+                        if isinstance(app.controller, Controller):
+                            old = app.controller.active()
+                            route = app.config.profiles.get(requested, ())
+                            direction = ("upgrade" if route and old in route and route.index(ident)>route.index(old)
+                                         else "downgrade" if route and old in route and route.index(ident)<route.index(old)
+                                         else "route")
+                            app.controller.transition_reason = f"{direction}: " + (
+                                "retry before output" if attempt > 1 else
+                                f"{'image, ' if images else ''}{'tools, ' if uses_tools else ''}context / session")
                         app.controller.activate(ident)
+                        app.telemetry.update(state="generating")
                         with app.controller.lease(ident):
                             success = self.forward(path, body, model, ident)
                         if success:
+                            self.monitor_outcome = "completed"
                             app.planner.succeeded(requested, key, ident)
                         return
                     except Retryable as exc:
                         if self.committed:
                             return
                         failure = exc
+                        app.telemetry.event("retry", ident, None, "local failure before output")
                         LOG.info("Retryable local failure for %s", ident)
                 self.error(503, "all eligible local attempts failed", "local_model_unavailable")
         except ValueError as e:
@@ -892,9 +966,28 @@ class Handler(BaseHTTPRequestHandler):
     def forward(self, path, payload, model, ident):
         url = local_url(model["base_url"])
         conn = http.client.HTTPConnection(url.hostname, url.port, timeout=self.app.config.timeout)
+        metrics = ResponseMetrics(self.app.telemetry, streaming=bool(payload.get("stream")))
+        if model.get("monitor_muse_stats") and model["driver"] == "process":
+            metrics.mark_log(self.app.config.state_dir / "backend.log")
+        successful = False
+        headers = {"Content-Type": "application/json"}
+        observe_muse = model.get("monitor_muse_stats") and path == "/v1/chat/completions"
+        # Verified native Muse timing header works for non-streaming requests.
+        # For OpenAI SSE, opt in to usage internally and suppress its extra
+        # usage-only chunk when the original caller did not request it.
+        extra_usage = False
+        upstream_payload = payload
+        if observe_muse:
+            headers["x-muse-inference-timings"] = "1"
+            options = payload.get("stream_options")
+            if payload.get("stream") and (options is None or isinstance(options, dict)) and not (options or {}).get("include_usage"):
+                upstream_payload = dict(payload, stream_options={**(options or {}), "include_usage": True})
+                extra_usage = True
         try:
-            conn.request("POST", path, body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+            conn.request("POST", path, body=json.dumps(upstream_payload).encode(), headers=headers)
             r = conn.getresponse()
+            if observe_muse and r.status == 200:
+                metrics.muse_headers(r.getheader("x-muse-inference-timings"))
             ctype = r.getheader("Content-Type", "application/json")
             if r.status != 200 or not payload.get("stream") or "text/event-stream" not in ctype:
                 body = r.read(MAX_RESPONSE + 1)
@@ -902,8 +995,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise Retryable("upstream response too large")
                 if retry_error(r.status, body):
                     raise Retryable("upstream model failed")
+                if r.status == 200:
+                    try:
+                        metrics.observe(json.loads(body))
+                    except (ValueError, UnicodeError):
+                        pass
                 self.send_body(r.status, body, ctype, ident)
-                return r.status == 200
+                successful = r.status == 200
+                return successful
             # Don't forward even headers until content/terminal success is observed.
             pending = bytearray()
             while True:
@@ -911,6 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not line or len(line) > MAX_RESPONSE:
                     raise Retryable("upstream ended before output")
                 pending += line
+                metrics.line(line)
                 semantic, error = semantic_line(line)
                 if error:
                     raise Retryable("upstream streaming error")
@@ -926,14 +1026,25 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             completed = b"data: [DONE]" in pending
             failed = False
+            metrics.publish()
             while line := r.readline(MAX_RESPONSE + 1):
+                metrics.line(line)
+                metrics.publish()
+                if extra_usage and line.startswith(b"data:"):
+                    try:
+                        obj = json.loads(line[5:])
+                        if isinstance(obj, dict) and obj.get("choices") == [] and isinstance(obj.get("usage"), dict):
+                            continue
+                    except (ValueError, UnicodeError):
+                        pass
                 self.wfile.write(line)
                 self.wfile.flush()
                 if semantic_line(line)[1]:
                     failed = True
                 if line.strip() == b"data: [DONE]":
                     completed = True
-            return completed and not failed
+            successful = completed and not failed
+            return successful
         except Retryable:
             raise
         except (OSError, http.client.HTTPException) as e:
@@ -942,6 +1053,9 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             raise Retryable("upstream connection failed") from e
         finally:
+            if successful:
+                metrics.log_stats()
+            metrics.publish(force=True)
             conn.close()
 
 
@@ -1013,15 +1127,22 @@ def compact_context(n):
     return f"{n:,}"
 
 
-def read_choice(cfg):
+def read_choice(cfg, timeout=None):
     if not sys.stdin.isatty() or any(len(n) > 1 for n in cfg.numbers):
+        if timeout is not None:
+            print("Select (Enter): ", end="", flush=True)
+            if not select.select([sys.stdin.fileno()], [], [], timeout)[0]:
+                return "f"
+            return sys.stdin.readline().strip()
         return input("Select: ").strip()
     fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
     print("Select: ", end="", flush=True)
     try:
-        tty.setcbreak(fd)
+        tty.setcbreak(fd, termios.TCSANOW)
         while True:
+            if timeout is not None and not select.select([fd], [], [], timeout)[0]:
+                return "f"
             key = os.read(fd, 1).decode(errors="ignore")
             if not key or key == "\x04":
                 raise EOFError
@@ -1039,10 +1160,28 @@ def read_choice(cfg):
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
-def menu(cfg, ctl):
+def live_choice(cfg):
+    print("Live · 2s refresh · ", end="", flush=True)
+    return read_choice(cfg, timeout=2)
+
+
+def menu(cfg, ctl, live=False):
+    notice = ""
     while True:
-        active = ctl.active()
-        print(f"Selected: {ctl.selected() or 'none'}  |  Active: {active or 'none'}" + ("  |  Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
+        if live:
+            print("\x1b[H\x1b[J", end="")
+            try:
+                print(render(snapshot(cfg, ctl)))
+            except Blocked as exc:
+                print(f"Controller status: {exc}")
+            if notice:
+                print(notice)
+        try:
+            active = ctl.active()
+        except Blocked:
+            active = None
+        if not live:
+            print(f"Selected: {ctl.selected() or 'none'}  |  Active: {active or 'none'}" + ("  |  Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
         print(f"{'Use':<8} {'Key':<3} {'Model':<21} {'Context':>7} {'PP/s':>6} {'TG/s':>5} {'Image':<11} {'VRAM':>6} {'Mode':<6}")
         for number, ident in sorted(cfg.numbers.items(), key=lambda x: int(x[0])):
             m = cfg.models[ident]
@@ -1053,7 +1192,7 @@ def menu(cfg, ctl):
             print(f"{use:<8} {number+'.':<3} {m['name'][:21]:<21} {ctx:>7} {str(m.get('prefill','-'))[:6]:>6} {str(m.get('generation','-'))[:5]:>5} {image:<11} {str(m.get('vram','-'))[:6]:>6} {status:<6}")
         print("A Custom Auto  |  X Fixed model  |  0 Unload  |  S Suspend  |  R Resume  |  F Refresh  |  Q / Esc Cancel")
         try:
-            choice = read_choice(cfg)
+            choice = live_choice(cfg) if live else read_choice(cfg)
         except (EOFError, KeyboardInterrupt):
             return
         if choice in ("", "q", "esc", "\x1b", "\r", "\n"):
@@ -1061,33 +1200,50 @@ def menu(cfg, ctl):
         choice = choice.lower()
         if choice == "f":
             continue
+        notice = ""
         if choice in ("a","x"):
             profile = choose_auto(cfg) if choice == "a" else choose_fixed(cfg)
             if profile is None:
                 continue
             try:
-                with ctl.exclusive():
+                with ctl.exclusive(wait=not live):
+                    if live:
+                        print("Switching model; safety checks in progress…", flush=True)
                     ctl.choose(profile, preload=profile not in cfg.profiles or cfg.raw.get("preload_auto",True))
+                if live:
+                    continue
                 return
             except (Blocked, Retryable) as exc:
-                print(f"Not switched: {exc}")
+                notice = f"Not switched: {exc}"
+                if not live:
+                    print(notice)
                 continue
         try:
-            with ctl.exclusive():
+            with ctl.exclusive(wait=not live):
                 if choice in ("s","r"):
                     (ctl.suspend if choice == "s" else ctl.resume)()
+                    if live:
+                        continue
                     return
                 if choice == "0":
                     ctl.ensure_resumed()
                     ctl.verify_known_active()
                     ctl.unload()
+                    if live:
+                        continue
                     return
                 if choice in cfg.numbers:
                     ident = cfg.resolve_choice(choice)
+                    if live:
+                        print("Switching model; safety checks in progress…", flush=True)
                     ctl.choose(ident, preload=ident not in cfg.profiles or cfg.raw.get("preload_auto",True))
+                    if live:
+                        continue
                     return
         except (Blocked, Retryable) as exc:
-            print(f"Not switched: {exc}")
+            notice = f"Not switched: {exc}"
+            if not live:
+                print(notice)
 
 
 def choose_fixed(cfg):
@@ -1142,9 +1298,17 @@ def main():
             return 0
         ctl = Controller(cfg)
         if args.action == "menu":
-            menu(cfg, ctl)
+            menu(cfg, ctl, live=sys.stdin.isatty() and sys.stdout.isatty())
+        elif args.action == "watch":
+            menu(cfg, ctl, live=sys.stdin.isatty() and sys.stdout.isatty())
         elif args.action == "status":
-            print(f"Selected: {ctl.selected() or 'none'} | Active: {ctl.active() or 'none'}" + (" | Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
+            state = snapshot(cfg, ctl)
+            if args.json:
+                # Never print private disk paths in machine-readable status.
+                state["cache"] = {k:v for k,v in state["cache"].items() if k != "disk_path"}
+                print(json.dumps(state))
+            else:
+                print(render(state, event_limit=15))
         elif args.action in ("a","auto-menu"):
             profile = choose_auto(cfg)
             if profile:
