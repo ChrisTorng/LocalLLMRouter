@@ -1,0 +1,59 @@
+{
+  "state_dir": "~/.local/state/local-llm-router",
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 18086,
+    "unix_socket": "~/.local/state/local-llm-router/router.sock"
+  },
+  "legacy": {
+    "command": [
+      "~/LLM/llm"
+    ],
+    "module": "~/LLM/llm",
+    "lock": "~/LLM/state/control.lock",
+    "unload_args": [
+      "0",
+      "--no-wait"
+    ]
+  },
+  "max_attempts": 2,
+  "models": [
+    {
+      "id": "model-a",
+      "number": 1,
+      "name": "Model A",
+      "driver": "legacy",
+      "legacy_model": "model-a",
+      "base_url": "http://127.0.0.1:18101",
+      "backend_model": "model-a",
+      "context": 262144,
+      "vision": true,
+      "tools": true,
+      "health_path": "/health",
+      "max_tokens_field": "max_tokens"
+    },
+    {
+      "id": "model-b",
+      "number": 2,
+      "name": "Model B",
+      "driver": "legacy",
+      "legacy_model": "model-b",
+      "base_url": "http://127.0.0.1:18102",
+      "backend_model": "model-b",
+      "context": 1048576,
+      "vision": true,
+      "tools": true,
+      "health_path": "/health",
+      "max_tokens_field": "max_tokens"
+    }
+  ],
+  "profiles": {
+    "auto": [
+      "model-a",
+      "model-b"
+    ],
+    "auto-from-long": [
+      "model-b"
+    ]
+  }
+}

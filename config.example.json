@@ -1,0 +1,114 @@
+{
+  "state_dir": "~/.local/state/local-llm-router",
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 18086
+  },
+  "request_timeout": 600,
+  "max_attempts": 2,
+  "max_sessions": 1000,
+  "models": [
+    {
+      "id": "quick-text",
+      "number": 1,
+      "name": "Fast text",
+      "context": 131072,
+      "vision": false,
+      "tools": true,
+      "backend_model": "quick-text",
+      "base_url": "http://127.0.0.1:18101",
+      "command": [
+        "/path/to/llama-server",
+        "--model",
+        "/path/to/text.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18101",
+        "--alias",
+        "quick-text",
+        "--ctx-size",
+        "131072",
+        "--parallel",
+        "1"
+      ],
+      "prefill": "-",
+      "generation": "-",
+      "vram": "example"
+    },
+    {
+      "id": "power-vision",
+      "number": 2,
+      "name": "Power / vision",
+      "context": 262144,
+      "vision": true,
+      "tools": true,
+      "backend_model": "power-vision",
+      "base_url": "http://127.0.0.1:18102",
+      "command": [
+        "/path/to/llama-server",
+        "--model",
+        "/path/to/vision.gguf",
+        "--mmproj",
+        "/path/to/projector.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18102",
+        "--alias",
+        "power-vision",
+        "--ctx-size",
+        "262144",
+        "--parallel",
+        "1"
+      ],
+      "prefill": "-",
+      "generation": "-",
+      "vram": "example"
+    },
+    {
+      "id": "long-vision",
+      "number": 3,
+      "name": "Long / vision",
+      "context": 1048576,
+      "vision": true,
+      "tools": true,
+      "backend_model": "long-vision",
+      "base_url": "http://127.0.0.1:18103",
+      "command": [
+        "/path/to/llama-server",
+        "--model",
+        "/path/to/long.gguf",
+        "--mmproj",
+        "/path/to/projector.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18103",
+        "--alias",
+        "long-vision",
+        "--ctx-size",
+        "1048576",
+        "--parallel",
+        "1"
+      ],
+      "prefill": "-",
+      "generation": "-",
+      "vram": "example"
+    }
+  ],
+  "profiles": {
+    "auto": [
+      "quick-text",
+      "power-vision",
+      "long-vision"
+    ],
+    "auto-from-power": [
+      "power-vision",
+      "long-vision"
+    ],
+    "auto-from-long": [
+      "long-vision"
+    ]
+  }
+}

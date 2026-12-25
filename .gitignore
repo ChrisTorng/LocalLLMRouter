@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+config.json
+*.local.json
+*.log
+*.sock
+state/
+.venv/
