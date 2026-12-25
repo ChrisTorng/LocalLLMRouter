@@ -112,5 +112,10 @@
     ]
   },
   "selected_profile": "auto",
-  "preload_auto": true
+  "preload_auto": true,
+  "numbered_profiles": {
+    "1": "auto",
+    "2": "auto-from-power",
+    "3": "auto-from-long"
+  }
 }

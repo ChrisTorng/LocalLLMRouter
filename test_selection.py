@@ -26,6 +26,31 @@ class SelectionTests(unittest.TestCase):
             models,_=catalog(cfg,[])
             self.assertIn("selected",{m["id"] for m in models})
 
+    def test_numbered_auto_and_fixed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg=Config({**self.make(tmp).raw,"numbered_profiles":{"1":"auto","2":"auto-power"}})
+            ctl=Controller(cfg)
+            with patch.object(ctl,"activate") as load, patch("local_llm_router.read_choice",return_value="2"):
+                menu(cfg,ctl)
+                load.assert_called_once_with("power")
+                self.assertEqual(ctl.selected(),"auto-power")
+            with patch.object(ctl,"activate") as load, patch("local_llm_router.read_choice",return_value="x"), patch("builtins.input",return_value="2"):
+                menu(cfg,ctl)
+                load.assert_called_once_with("power")
+                self.assertEqual(ctl.selected(),"power")
+            with self.assertRaises(ValueError):
+                cfg.resolve_choice("auto",fixed=True)
+            with self.assertRaises(ValueError):
+                Config({**cfg.raw,"numbered_profiles":{"1":"auto-power"}})
+            path=pathlib.Path(tmp)/"config.json";path.write_text(json.dumps({**cfg.raw,"preload_auto":False}))
+            with patch("sys.argv",["llm-router","--config",str(path),"1"]):
+                self.assertEqual(main(),0)
+            self.assertEqual(Controller(cfg).selected(),"auto")
+            with patch.object(Controller,"activate") as load, patch("sys.argv",["llm-router","--config",str(path),"fix","2"]):
+                self.assertEqual(main(),0)
+                load.assert_called_once_with("power")
+            self.assertEqual(Controller(cfg).selected(),"power")
+
     def test_suspend_resume_failure_and_no_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg=self.make(tmp);ctl=Controller(cfg);current=["fast"]
@@ -49,6 +74,18 @@ class SelectionTests(unittest.TestCase):
                 ctl.suspend()
                 self.assertEqual(ctl.resume(),{"restored":False})
                 self.assertIsNone(current[0])
+
+    def test_resume_retries_only_safety_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw=self.make(tmp).raw
+            raw["models"][0]["preflight"]=["/check"]
+            cfg=Config(raw);ctl=Controller(cfg);current=["fast"]
+            with patch.object(ctl,"active",side_effect=lambda:current[0]), patch.object(ctl,"unload",side_effect=lambda:current.__setitem__(0,None)), patch.object(ctl,"activate",side_effect=lambda x:current.__setitem__(0,x)) as activate, patch.object(ctl,"healthy",return_value=True), patch.object(ctl,"command",side_effect=[Blocked("GPU busy"),None]) as check, patch("local_llm_router.time.sleep") as wait:
+                ctl.suspend()
+                self.assertEqual(ctl.resume(),{"restored":True})
+                self.assertEqual(check.call_count,2)
+                wait.assert_called_once()
+                activate.assert_called_once_with("fast")
 
     def test_legacy_delegation(self):
         with tempfile.TemporaryDirectory() as tmp:

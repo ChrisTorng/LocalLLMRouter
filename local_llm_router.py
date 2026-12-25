@@ -119,6 +119,14 @@ class Config:
             if any(x not in self.models for x in route):
                 raise ValueError("profile references unknown model")
             self.profiles[name] = tuple(route)
+        self.numbered_profiles = raw.get("numbered_profiles", {})
+        if not isinstance(self.numbered_profiles, dict):
+            raise ValueError("numbered_profiles must map model numbers to Auto profiles")
+        for number, profile in self.numbered_profiles.items():
+            if number not in self.numbers or not isinstance(profile, str) or profile not in self.profiles:
+                raise ValueError("numbered_profiles must reference configured numbers and profiles")
+            if self.profiles[profile][0] != self.numbers[number]:
+                raise ValueError("numbered Auto profile must start with its numbered model")
         self.current_profile = raw.get("current_profile")
         names = list(self.models) + list(self.aliases) + list(self.profiles)
         if self.current_profile:
@@ -138,6 +146,9 @@ class Config:
         self.settle_after_unload = float(raw.get("settle_after_unload", 3))
         if not math.isfinite(self.settle_after_unload) or not 0 <= self.settle_after_unload <= 30:
             raise ValueError("settle_after_unload must be 0–30 seconds")
+        self.resume_preflight_timeout = float(raw.get("resume_preflight_timeout", 5))
+        if not math.isfinite(self.resume_preflight_timeout) or not 0 <= self.resume_preflight_timeout <= 30:
+            raise ValueError("resume_preflight_timeout must be 0–30 seconds")
         for m in self.models.values():
             for key, maximum in (("settle_after_unload", 30), ("post_unload_timeout", 30)):
                 if key in m and (not math.isfinite(float(m[key])) or not 0 <= float(m[key]) <= maximum):
@@ -153,6 +164,14 @@ class Config:
             argv(raw["legacy"]["command"])
             if not raw["legacy"].get("module") or not raw["legacy"].get("lock"):
                 raise ValueError("legacy adapter requires module and lock")
+
+    def resolve_choice(self, value, fixed=False):
+        if value in self.numbers:
+            return self.numbers[value] if fixed else self.numbered_profiles.get(value, self.numbers[value])
+        ident = self.aliases.get(value, value)
+        if ident not in self.models and (fixed or ident not in self.profiles):
+            raise ValueError("unknown fixed model" if fixed else "unknown manual model or Auto profile")
+        return ident
 
     @classmethod
     def load(cls, path):
@@ -354,7 +373,7 @@ def retry_error(status, data):
     if status not in (400, 413, 422, 500, 507):
         return False
     text = data[:65536].decode("utf-8", "replace").lower()
-    return any(x in text for x in RETRY_HINTS)
+    return any(x in text for x in RETRY_HINTS) or (status == 500 and "executor failed to execute the batch" in text)
 
 
 def proc_identity(pid):
@@ -518,6 +537,20 @@ class Controller:
         if active is not None and active != rec["active"]:
             raise Blocked("another model is active; recovery retained")
         if rec["active"] is not None:
+            model = self.cfg.models[rec["active"]]
+            if active is None and model.get("preflight"):
+                # Resume can follow unload immediately. GPU utilization counters
+                # may take a few seconds to settle, so retry only the read-only
+                # configured safety check, never bypass it or retry a model load.
+                deadline = time.monotonic() + self.cfg.resume_preflight_timeout
+                while True:
+                    try:
+                        self.command(model["preflight"], timeout=min(30, max(.1, deadline-time.monotonic())))
+                        break
+                    except Blocked:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(min(.5, max(0, deadline-time.monotonic())))
             self.activate(rec["active"])
             if self.active() != rec["active"] or not self.healthy(self.cfg.models[rec["active"]]):
                 raise Blocked("restore verification failed; recovery retained")
@@ -1010,15 +1043,15 @@ def menu(cfg, ctl):
     while True:
         active = ctl.active()
         print(f"Selected: {ctl.selected() or 'none'}  |  Active: {active or 'none'}" + ("  |  Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
-        print(f"{'Use':<8} {'Key':<3} {'Model':<21} {'Context':>7} {'PP/s':>6} {'TG/s':>5} {'Image':<11} {'VRAM':>6} {'State':<6}")
+        print(f"{'Use':<8} {'Key':<3} {'Model':<21} {'Context':>7} {'PP/s':>6} {'TG/s':>5} {'Image':<11} {'VRAM':>6} {'Mode':<6}")
         for number, ident in sorted(cfg.numbers.items(), key=lambda x: int(x[0])):
             m = cfg.models[ident]
             use = str(m.get("purpose", "-"))[:8]
             ctx = str(m.get("context_label", compact_context(m["context"])))[:7]
             image = str(m.get("image_label", "Yes" if m["vision"] else "No"))[:11]
-            status = "Active" if ident == active else "-"
+            status = ("Auto" if number in cfg.numbered_profiles else "Fixed") + ("*" if ident == active else "")
             print(f"{use:<8} {number+'.':<3} {m['name'][:21]:<21} {ctx:>7} {str(m.get('prefill','-'))[:6]:>6} {str(m.get('generation','-'))[:5]:>5} {image:<11} {str(m.get('vram','-'))[:6]:>6} {status:<6}")
-        print("A Auto profile  |  0 Unload  |  S Suspend  |  R Resume  |  F Refresh  |  Q / Esc Cancel")
+        print("A Custom Auto  |  X Fixed model  |  0 Unload  |  S Suspend  |  R Resume  |  F Refresh  |  Q / Esc Cancel")
         try:
             choice = read_choice(cfg)
         except (EOFError, KeyboardInterrupt):
@@ -1028,13 +1061,13 @@ def menu(cfg, ctl):
         choice = choice.lower()
         if choice == "f":
             continue
-        if choice == "a":
-            profile = choose_auto(cfg)
+        if choice in ("a","x"):
+            profile = choose_auto(cfg) if choice == "a" else choose_fixed(cfg)
             if profile is None:
                 continue
             try:
                 with ctl.exclusive():
-                    ctl.choose(profile, preload=cfg.raw.get("preload_auto",True))
+                    ctl.choose(profile, preload=profile not in cfg.profiles or cfg.raw.get("preload_auto",True))
                 return
             except (Blocked, Retryable) as exc:
                 print(f"Not switched: {exc}")
@@ -1050,10 +1083,25 @@ def menu(cfg, ctl):
                     ctl.unload()
                     return
                 if choice in cfg.numbers:
-                    ctl.choose(cfg.numbers[choice])
+                    ident = cfg.resolve_choice(choice)
+                    ctl.choose(ident, preload=ident not in cfg.profiles or cfg.raw.get("preload_auto",True))
                     return
         except (Blocked, Retryable) as exc:
             print(f"Not switched: {exc}")
+
+
+def choose_fixed(cfg):
+    print("Fixed model (no automatic upgrade):")
+    for number, ident in sorted(cfg.numbers.items(), key=lambda x:int(x[0])):
+        print(f"  {number}. {cfg.models[ident]['name']}")
+    try:
+        choice = input("Fixed model [number or ID, Enter to cancel]: ").strip()
+        return cfg.resolve_choice(choice, fixed=True) if choice else None
+    except (EOFError, KeyboardInterrupt):
+        return None
+    except ValueError as exc:
+        print(f"Not switched: {exc}")
+        return None
 
 
 def choose_auto(cfg):
@@ -1101,7 +1149,7 @@ def main():
             profile = choose_auto(cfg)
             if profile:
                 with ctl.exclusive():
-                    ctl.choose(profile, preload=cfg.raw.get("preload_auto",True))
+                    ctl.choose(profile, preload=profile not in cfg.profiles or cfg.raw.get("preload_auto",True))
         else:
             with ctl.exclusive():
                 if args.action in ("unload","0","stop","off"):
@@ -1115,8 +1163,9 @@ def main():
                     result = ctl.resume()
                     print(json.dumps(result) if args.json else ("Restored" if result["restored"] else "Nothing to restore"))
                 else:
-                    requested = args.model if args.action in ("load","select","start") else args.action
-                    ident = cfg.numbers.get(requested, cfg.aliases.get(requested, requested))
+                    fixed = args.action in ("fix","fixed")
+                    requested = args.model if args.action in ("load","select","start","fix","fixed") else args.action
+                    ident = cfg.resolve_choice(requested, fixed=fixed)
                     ctl.choose(ident, preload=ident not in cfg.profiles or cfg.raw.get("preload_auto",True))
         return 0
     except (ValueError, Blocked, Retryable, OSError) as e:

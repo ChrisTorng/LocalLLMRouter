@@ -44,8 +44,8 @@ class Backend(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.received.append(payload)
         mode = self.server.mode
-        if mode == "oom":
-            body = b'{"error":{"message":"CUDA out of memory"}}'
+        if mode in ("oom","executor-failure"):
+            body = b'{"error":{"message":"CUDA out of memory"}}' if mode == "oom" else b'{"error":{"message":"Generation failed: executor failed to execute the batch"}}'
             self.send_response(500)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -166,6 +166,11 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.ask()[:2],(200,"power"))
         self.assertEqual(self.ctl.calls,["quick","power"])
         self.assertEqual(self.servers[0].received[0]["messages"],self.servers[1].received[0]["messages"])
+
+    def test_executor_failure_retry(self):
+        self.servers[0].mode="executor-failure"
+        self.assertEqual(self.ask()[:2],(200,"power"))
+        self.assertEqual(self.ctl.calls,["quick","power"])
 
     def test_manual_no_retry_and_budget(self):
         self.servers[0].mode="oom"
