@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -129,6 +130,15 @@ class Config:
         self.max_attempts = int(raw.get("max_attempts", 2))
         if not 1 <= self.max_attempts <= 8:
             raise ValueError("max_attempts must be from 1 to 8")
+        self.settle_after_unload = float(raw.get("settle_after_unload", 3))
+        if not math.isfinite(self.settle_after_unload) or not 0 <= self.settle_after_unload <= 30:
+            raise ValueError("settle_after_unload must be 0–30 seconds")
+        for m in self.models.values():
+            for key, maximum in (("settle_after_unload", 30), ("post_unload_timeout", 30)):
+                if key in m and (not math.isfinite(float(m[key])) or not 0 <= float(m[key]) <= maximum):
+                    raise ValueError(f"{key} must be 0–{maximum} seconds")
+            if m.get("post_unload_preflight"):
+                argv(m["post_unload_preflight"])
         self.timeout = float(raw.get("request_timeout", 600))
         self.max_sessions = max(1, min(10000, int(raw.get("max_sessions", 1000))))
         self.listen = raw.get("listen", {"host": "127.0.0.1", "port": 18086})
@@ -492,6 +502,21 @@ class Controller:
                 self.command(m["preflight"], timeout=30)
             if self.process_state():
                 self.unload()
+                # A just-exited native CUDA process can leave the GPU's sampled
+                # utilization high briefly. Wait, then let the established
+                # launcher perform its own actual (non-bypassed) GPU preflight.
+                time.sleep(float(m.get("settle_after_unload", self.cfg.settle_after_unload)))
+                if m.get("post_unload_preflight"):
+                    deadline = time.monotonic() + float(m.get("post_unload_timeout", 5))
+                    while True:
+                        remaining = max(0.1, deadline - time.monotonic())
+                        try:
+                            self.command(m["post_unload_preflight"], timeout=min(2, remaining))
+                            break
+                        except Blocked:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(min(.5, max(0, deadline - time.monotonic())))
             self.command([*self.legacy["command"], m["legacy_model"], *m.get("load_args", ["--no-wait"])], retry_on_failure=True)
             if self.active() != ident or not self.healthy(m):
                 raise Blocked("host launcher did not verify the requested model")
