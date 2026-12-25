@@ -32,6 +32,8 @@ def label_and_alias(cfg, ident):
     if ident in cfg.profiles:
         start = cfg.models[cfg.profiles[ident][0]]
         return "Auto · " + start["name"] + " (" + ident + ")", ident
+    if ident == "selected" and cfg.selected_profile:
+        return "Terminal selected", "local-selected"
     if ident == "current" and cfg.current_profile:
         return "Current resident", "local-current"
     raise ValueError("unknown router model")
@@ -45,6 +47,8 @@ def catalog(cfg, existing, keep_extra=False):
     order += list(cfg.aliases)
     if cfg.current_profile:
         order.append("current")
+    if cfg.selected_profile:
+        order.append("selected")
     if len(order) != len(public) or set(order) != set(public):
         raise ValueError("router model catalog disagrees with its model IDs")
     result = []

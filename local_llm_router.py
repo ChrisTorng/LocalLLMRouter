@@ -125,6 +125,11 @@ class Config:
             if self.current_profile not in names or "current" in names:
                 raise ValueError("current_profile must reference an existing model, alias or profile without a current alias")
             names.append("current")
+        self.selected_profile = raw.get("selected_profile")
+        if self.selected_profile is not None:
+            if self.selected_profile not in self.models and self.selected_profile not in self.profiles:
+                raise ValueError("selected_profile must name a model or Auto profile")
+            names.append("selected")
         if len(set(names)) != len(names):
             raise ValueError("model IDs, aliases and profile names cannot collide")
         self.max_attempts = int(raw.get("max_attempts", 2))
@@ -169,6 +174,12 @@ class Config:
         if self.current_profile:
             models.append({"id":"current","object":"model","owned_by":"local",
                            "name":"Current resident or configured fallback",
+                           "context_length":max(m["context"] for m in self.models.values()),
+                           "max_model_len":max(m["context"] for m in self.models.values()),
+                           "input_modalities":["text","image"] if any(m["vision"] for m in self.models.values()) else ["text"]})
+        if self.selected_profile:
+            models.append({"id":"selected","object":"model","owned_by":"local",
+                           "name":"Terminal-selected model or Auto profile",
                            "context_length":max(m["context"] for m in self.models.values()),
                            "max_model_len":max(m["context"] for m in self.models.values()),
                            "input_modalities":["text","image"] if any(m["vision"] for m in self.models.values()) else ["text"]})
@@ -378,6 +389,8 @@ class Controller:
         cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(cfg.state_dir, 0o700)
         self.record = cfg.state_dir / "active.json"
+        self.selection_record = cfg.state_dir / "selection.json"
+        self.recovery_record = cfg.state_dir / "suspend.json"
         self.children = {}
         self.lock_path = cfg.state_dir / "router.lock"
         self.legacy = cfg.raw.get("legacy")
@@ -395,6 +408,126 @@ class Controller:
         with self.lock_path.open("a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             yield
+
+    def selected(self):
+        if self.selection_record.exists():
+            try:
+                value = json.loads(self.selection_record.read_text())["selected"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise Blocked("invalid terminal selection record") from exc
+            if value not in self.cfg.profiles and value not in self.cfg.models:
+                raise Blocked("selected mode is no longer configured")
+            return value
+        return self.cfg.selected_profile
+
+    def selection_generation(self):
+        try:
+            return str(json.loads(self.selection_record.read_text()).get("generation",0))
+        except (OSError, ValueError):
+            return "0"
+
+    def recovery(self):
+        if not self.recovery_record.exists():
+            return None
+        try:
+            rec = json.loads(self.recovery_record.read_text())
+            if rec["active"] is not None and rec["active"] not in self.cfg.models:
+                raise ValueError("unknown saved model")
+            if rec["selected"] is not None and rec["selected"] not in self.cfg.models and rec["selected"] not in self.cfg.profiles:
+                raise ValueError("unknown saved selection")
+            if rec["phase"] not in ("prepared", "unloaded"):
+                raise ValueError("unknown phase")
+            return rec
+        except (OSError, TypeError, KeyError, ValueError) as exc:
+            raise Blocked("invalid suspend recovery record; retain it for operator review") from exc
+
+    def old_recovery(self):
+        path = (self.legacy or {}).get("suspend_record")
+        return bool(path and expand_path(path).is_file())
+
+    def pending(self):
+        return self.recovery() is not None or self.old_recovery()
+
+    def ensure_resumed(self):
+        if self.recovery() is not None or self.old_recovery():
+            raise Blocked("suspended; run llm r first")
+
+    def verify_known_active(self):
+        active = self.active()
+        if active is None and (self.process_state() or self.legacy_state()):
+            raise Blocked("active host model is not configured; nothing changed")
+        if active is not None and active not in self.cfg.models:
+            raise Blocked("active model is not configured; nothing changed")
+        return active
+
+    def choose(self, ident, preload=True):
+        self.ensure_resumed()
+        if ident not in self.cfg.models and ident not in self.cfg.profiles:
+            raise ValueError("unknown manual model or Auto profile")
+        self.verify_known_active()
+        if preload:
+            self.activate(self.cfg.profiles[ident][0] if ident in self.cfg.profiles else ident)
+        safe_write(self.selection_record, {"selected": ident, "generation": time.time_ns()})
+
+    def suspend(self):
+        # Caller holds exclusive() throughout. Prefer established host recovery,
+        # including unnumbered contexts and Ollama, when it owns the resident.
+        if self.old_recovery() or (
+            not self.recovery() and not self.process_state()
+            and (self.legacy or {}).get("suspend_record")
+            and hasattr(self.legacy_module, "loaded_selection")
+            and self.legacy_module.loaded_selection()
+        ):
+            if self.recovery() is not None or self.process_state():
+                raise Blocked("conflicting recovery or active native process")
+            was_active = bool(self.legacy_module.loaded_selection()) if hasattr(self.legacy_module,"loaded_selection") else bool(self.legacy_state())
+            self.command([*self.legacy["command"], "s"])
+            if not self.old_recovery():
+                raise Blocked("host suspend record was not saved")
+            return {"unloaded":was_active}
+        active = self.verify_known_active()
+        rec = self.recovery()
+        if rec is None:
+            rec = {"active":active, "selected":self.selected(), "phase":"prepared",
+                   "boot_id":pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+            safe_write(self.recovery_record, rec)
+        elif active is not None and active != rec["active"]:
+            raise Blocked("another model is active; recovery retained")
+        if active is not None:
+            self.unload()
+        if self.verify_known_active() is not None:
+            raise Blocked("model did not unload; recovery retained")
+        rec["phase"] = "unloaded"
+        safe_write(self.recovery_record, rec)
+        return {"unloaded":active is not None}
+
+    def resume(self):
+        rec = self.recovery()
+        if self.old_recovery():
+            if rec is not None or self.process_state():
+                raise Blocked("conflicting recovery or active native process")
+            self.command([*self.legacy["command"], "r"])
+            if self.old_recovery():
+                raise Blocked("host recovery remains pending")
+            return {"restored":bool(self.legacy_module.loaded_selection()) if hasattr(self.legacy_module,"loaded_selection") else bool(self.legacy_state())}
+        if rec is None:
+            return {"restored":False}
+        if rec.get("boot_id") != pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+            raise Blocked("recovery belongs to a previous boot; review checkpoint before restoring")
+        active = self.verify_known_active()
+        if active is not None and active != rec["active"]:
+            raise Blocked("another model is active; recovery retained")
+        if rec["active"] is not None:
+            self.activate(rec["active"])
+            if self.active() != rec["active"] or not self.healthy(self.cfg.models[rec["active"]]):
+                raise Blocked("restore verification failed; recovery retained")
+        if rec["selected"] is not None:
+            if self.selected() != rec["selected"]:
+                safe_write(self.selection_record, {"selected":rec["selected"], "generation":time.time_ns()})
+        else:
+            self.selection_record.unlink(missing_ok=True)
+        self.recovery_record.unlink()
+        return {"restored":rec["active"] is not None}
 
     def process_state(self):
         try:
@@ -680,6 +813,14 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         try:
             with app.lock, app.controller.exclusive():
+                if isinstance(app.controller, Controller):
+                    app.controller.ensure_resumed()
+                if requested == "selected" and app.config.selected_profile:
+                    requested = app.controller.selected()
+                    if session:
+                        session = app.controller.selection_generation() + ":" + session
+                    if not requested:
+                        raise Blocked("no terminal selection")
                 resident = app.controller.active() if requested == "current" and app.config.current_profile else None
                 candidates, key = app.planner.plan(requested, payload, session, reset, resident)
                 failure = None
@@ -868,7 +1009,7 @@ def read_choice(cfg):
 def menu(cfg, ctl):
     while True:
         active = ctl.active()
-        print(f"Active: {active or 'none'}")
+        print(f"Selected: {ctl.selected() or 'none'}  |  Active: {active or 'none'}" + ("  |  Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
         print(f"{'Use':<8} {'Key':<3} {'Model':<21} {'Context':>7} {'PP/s':>6} {'TG/s':>5} {'Image':<11} {'VRAM':>6} {'State':<6}")
         for number, ident in sorted(cfg.numbers.items(), key=lambda x: int(x[0])):
             m = cfg.models[ident]
@@ -877,34 +1018,71 @@ def menu(cfg, ctl):
             image = str(m.get("image_label", "Yes" if m["vision"] else "No"))[:11]
             status = "Active" if ident == active else "-"
             print(f"{use:<8} {number+'.':<3} {m['name'][:21]:<21} {ctx:>7} {str(m.get('prefill','-'))[:6]:>6} {str(m.get('generation','-'))[:5]:>5} {image:<11} {str(m.get('vram','-'))[:6]:>6} {status:<6}")
-        print("API Auto profiles (select in your client): " + ", ".join(cfg.profiles))
-        print("0 Unload  |  r Refresh  |  q / Esc Cancel")
+        print("A Auto profile  |  0 Unload  |  S Suspend  |  R Resume  |  F Refresh  |  Q / Esc Cancel")
         try:
             choice = read_choice(cfg)
         except (EOFError, KeyboardInterrupt):
             return
         if choice in ("", "q", "esc", "\x1b", "\r", "\n"):
             return
-        if choice == "r":
+        choice = choice.lower()
+        if choice == "f":
             continue
+        if choice == "a":
+            profile = choose_auto(cfg)
+            if profile is None:
+                continue
+            try:
+                with ctl.exclusive():
+                    ctl.choose(profile, preload=cfg.raw.get("preload_auto",True))
+                return
+            except (Blocked, Retryable) as exc:
+                print(f"Not switched: {exc}")
+                continue
         try:
             with ctl.exclusive():
+                if choice in ("s","r"):
+                    (ctl.suspend if choice == "s" else ctl.resume)()
+                    return
                 if choice == "0":
+                    ctl.ensure_resumed()
+                    ctl.verify_known_active()
                     ctl.unload()
                     return
                 if choice in cfg.numbers:
-                    ctl.activate(cfg.numbers[choice])
+                    ctl.choose(cfg.numbers[choice])
                     return
         except (Blocked, Retryable) as exc:
             print(f"Not switched: {exc}")
 
 
+def choose_auto(cfg):
+    profiles = list(cfg.profiles)
+    if not profiles:
+        print("No Auto profiles configured")
+        return None
+    print("Auto start:")
+    for idx, name in enumerate(profiles, 1):
+        print(f"  {idx}. {name:<20} " + " → ".join(cfg.models[x]["name"] for x in cfg.profiles[name]))
+    try:
+        choice = input("Auto profile [number, Enter to cancel]: ").strip()
+        return profiles[int(choice)-1] if choice.isdecimal() and 1 <= int(choice) <= len(profiles) else None
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=os.environ.get("LOCAL_LLM_ROUTER_CONFIG", "~/.config/local-llm-router/config.json"))
-    parser.add_argument("action", nargs="?", choices=("menu","serve","status","load","unload","validate"), default="menu")
+    parser.add_argument("action", nargs="?", default="menu")
     parser.add_argument("model", nargs="?")
+    parser.add_argument("--json", action="store_true", help="machine-readable suspend/resume result")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--no-wait", action="store_true", help="compatibility; safety preflight remains enforced")
+
     args = parser.parse_args()
+    if args.status:
+        args.action = "status"
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
         cfg = Config.load(expand_path(args.config))
@@ -918,16 +1096,28 @@ def main():
         if args.action == "menu":
             menu(cfg, ctl)
         elif args.action == "status":
-            print(ctl.active() or "none")
+            print(f"Selected: {ctl.selected() or 'none'} | Active: {ctl.active() or 'none'}" + (" | Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
+        elif args.action in ("a","auto-menu"):
+            profile = choose_auto(cfg)
+            if profile:
+                with ctl.exclusive():
+                    ctl.choose(profile, preload=cfg.raw.get("preload_auto",True))
         else:
             with ctl.exclusive():
-                if args.action == "unload":
+                if args.action in ("unload","0","stop","off"):
+                    ctl.ensure_resumed()
+                    ctl.verify_known_active()
                     ctl.unload()
+                elif args.action in ("s","suspend"):
+                    result = ctl.suspend()
+                    print(json.dumps(result) if args.json else ("Suspended" if result["unloaded"] else "Nothing to unload; recovery retained"))
+                elif args.action in ("r","resume"):
+                    result = ctl.resume()
+                    print(json.dumps(result) if args.json else ("Restored" if result["restored"] else "Nothing to restore"))
                 else:
-                    ident = cfg.numbers.get(args.model, cfg.aliases.get(args.model, args.model))
-                    if ident not in cfg.models:
-                        raise ValueError("load requires a configured manual model ID or number")
-                    ctl.activate(ident)
+                    requested = args.model if args.action in ("load","select","start") else args.action
+                    ident = cfg.numbers.get(requested, cfg.aliases.get(requested, requested))
+                    ctl.choose(ident, preload=ident not in cfg.profiles or cfg.raw.get("preload_auto",True))
         return 0
     except (ValueError, Blocked, Retryable, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)

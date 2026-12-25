@@ -110,5 +110,7 @@
     "auto-from-long": [
       "long-vision"
     ]
-  }
+  },
+  "selected_profile": "auto",
+  "preload_auto": true
 }
