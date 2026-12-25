@@ -1,5 +1,7 @@
 # LocalLLMRouter
 
+![Project preview](docs/project-preview.webp)
+
 A configurable, local-only model launcher and OpenAI-compatible router for Linux. A single endpoint exposes explicit models and ordered Auto profiles. No external inference API is used.
 
 ## Quick start
