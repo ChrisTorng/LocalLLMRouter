@@ -292,67 +292,89 @@ def snapshot(cfg, ctl, hardware=True):
                 disk_bytes=disk_cache_bytes(cache.get("disk_path")) if hardware else None)
 
 
-def render(s, event_limit=5):
-    def num(v, suffix=""):
-        return f"{v:,}{suffix}" if v is not None else "?"
-    def rate(v):
-        return f"{v:.1f}" if v is not None else "?"
-    lines = [f"Selected: {s['selected'] or 'none'}  |  Active: {s['active'] or 'none'}"
-             + ("  |  Suspended" if s["suspended"] else "")]
-    for gpu in s["gpu"]:
-        if len(gpu) == 4:
-            lines.append(f"GPU: {gpu[0]}  {gpu[1]}%  |  VRAM {gpu[2]} / {gpu[3]} MiB")
-    if not s["gpu"]:
-        lines.append("GPU / VRAM: unavailable")
-    if s["ram"]:
-        used, total = s["ram"]
-        rss = f"  |  Backend RSS {s['backend_rss']/1048576:.2f} GiB (whole process tree)" if s.get("backend_rss") is not None else ""
-        lines.append(f"Host RAM: {used/1048576:.1f} / {total/1048576:.1f} GiB" + rss)
-    cache = s["cache"]
+def _num(v, suffix=""):
+    return f"{v:,}{suffix}" if v is not None else "-"
+
+
+def _rate(v):
+    return f"{v:.1f}" if v is not None else "-"
+
+
+def selection_line(s):
+    return (f"Selected: {s['selected'] or 'none'}  |  Active: {s['active'] or 'none'}"
+            + ("  |  Suspended" if s["suspended"] else ""))
+
+
+def status_lines(s):
+    """Exactly eight rows, even without a request, cache, or GPU."""
+    gpu = next((g for g in s["gpu"] if len(g) == 4), None)
+    gpu_line = (f"{gpu[0]}  {gpu[1]:>3}%  |  VRAM {gpu[2]:>5} / {gpu[3]} MiB"
+                if gpu else "GPU unavailable")
+    if len(s["gpu"]) > 1:
+        gpu_line += f"  (+{len(s['gpu'])-1} GPU)"
+    ram = s.get("ram")
+    ram_text = f"{ram[0]/1048576:5.1f} / {ram[1]/1048576:.1f} GiB" if ram else "-"
+    rss = s.get("backend_rss")
+    rss_text = f"{rss/1048576:.2f} GiB" if rss is not None else "-"
+    c = s["cache"]
     details = []
-    if cache.get("ram_mib") is not None:
-        details.append(f"RAM cache limit {cache['ram_mib']} MiB")
-    if cache.get("ram_mib") is not None and cache.get("ram_mib") > 0:
-        details.append("RAM cache enabled (actual bytes unreported)")
-    if cache.get("prefix_entries") is not None:
-        details.append(f"prefix cache {cache['prefix_entries']} entries configured")
-    if cache.get("disk_path"):
-        details.append("disk cache " + (f"{s['disk_bytes']/1048576:.1f} MiB stored" if s["disk_bytes"] is not None else "size unavailable"))
-    if cache.get("disk_mib") is not None:
-        details.append(f"disk limit {cache['disk_mib']} MiB")
-    if details:
-        details.append("KV allocation bytes unknown")
-    lines.append("Cache: " + (" | ".join(details) if details else "backend allocation unknown"))
+    if c.get("ram_mib") is not None:
+        details.append(f"RAM limit {c['ram_mib']:,} MiB")
+    if c.get("prefix_entries") is not None:
+        details.append(f"prefix entries {c['prefix_entries']}")
+    if c.get("disk_path"):
+        disk = s.get("disk_bytes")
+        stored = f"{disk/1048576:.1f}" if disk is not None else "-"
+        limit = c.get("disk_mib")
+        details.append(f"disk {stored}" + (f"/{limit:,}" if limit is not None else "") + " MiB")
     r = s["request"]
     counts = s["outcomes"]
-    lines.append(f"Router prompts: {s['count']}  |  OK {counts.get('completed',0)}  |  failed {counts.get('failed',0)}")
-    if r:
-        inp = num(r.get("input")) if r.get("input") is not None else "~" + num(r.get("estimated_input"))
-        out = num(r.get("output")) + " tok" if r.get("output") is not None else num(r.get("output_chars",0)) + " chars (tokens unreported)"
-        elapsed = max(0, r.get("ended", time.time()) - r.get("started", time.time()))
-        lines.extend([
-            f"#{r['count']} {r['state']}  |  {r.get('model') or r.get('requested','?')}  |  {elapsed:.1f}s  |  attempt {r.get('attempt',0)}",
-            f"Input {inp} tok  |  Output {out}  |  images {r.get('images',0)}  |  tools {'yes' if r.get('tools') else 'no'}",
-            f"Context {num(r.get('context'))} tok  |  Reserved output {num(r.get('output_budget'))} tok",
-            f"Actual cache hit {num(r.get('cached_tokens'),' tok')}"+(f" ({100*r['cached_tokens']/r['input']:.1f}%)" if r.get("input") and r.get("cached_tokens") is not None else "")+f"  |  PP {rate(r.get('pp'))} tok/s  |  TG {rate(r.get('tg'))} tok/s  |  TTFT {rate(r.get('ttft'))}s"])
-        if r.get("metric_source"):
-            lines.append("Source: " + r["metric_source"])
-        elif r.get("output") is None and r.get("chars_per_second") is not None:
-            lines.append(f"Streaming {rate(r['chars_per_second'])} chars/s (not tokens)")
-        observed = []
-        if r.get("observed_pp") is not None and r.get("pp") is None:
-            observed.append(f"PP ~{rate(r['observed_pp'])} tok/s")
-        if r.get("observed_tg") is not None and r.get("tg") is None:
-            observed.append(f"TG ~{rate(r['observed_tg'])} tok/s")
-        if observed:
-            lines.append("Observed " + " | ".join(observed) + " (wall-time estimate)")
-    else:
-        lines.append("No router requests recorded yet.")
+    rows = [
+        f"GPU       {gpu_line}",
+        f"RAM       Host {ram_text}  |  Backend RSS {rss_text} (process tree)",
+        "Cache     " + ("  |  ".join(details) if details else "-") + "  |  KV bytes unknown",
+        f"Requests  Total {s['count']:>6,}  |  OK {counts.get('completed',0):>6,}  |  Failed {counts.get('failed',0):>6,}",
+    ]
+    if not r:
+        return rows + ["Latest    No router requests recorded yet.", "Tokens    -", "Reuse     -", "Live rate -"]
+    inp = _num(r.get("input")) if r.get("input") is not None else "~" + _num(r.get("estimated_input"))
+    out = _num(r.get("output")) if r.get("output") is not None else _num(r.get("output_chars",0))+" chars"
+    elapsed = max(0, r.get("ended", time.time()) - r.get("started", time.time()))
+    cached = r.get("cached_tokens")
+    reuse = _num(cached, " tok") + (f" ({100*cached/r['input']:.1f}%)" if r.get("input") and cached is not None else "")
+    def live_rate(key):
+        if r.get(key) is not None:
+            return _rate(r[key])
+        observed = r.get("observed_"+key)
+        return "~"+_rate(observed) if observed is not None else "-"
+    pp, tg = live_rate("pp"), live_rate("tg")
+    source = ("~ = wall-time estimate" if pp.startswith("~") or tg.startswith("~")
+              else "backend measured" if pp != "-" or tg != "-" else "unreported")
+    if tg == "-" and r.get("chars_per_second") is not None:
+        source += f"; stream {_rate(r['chars_per_second'])} chars/s"
+    return rows + [
+        f"Latest    #{r.get('count','-')} {r.get('state','-'):<10} | {r.get('model') or r.get('requested','-')} | {elapsed:6.1f}s | attempt {r.get('attempt',0)}",
+        f"Tokens    In {inp:>9} | Out {out:>10} | Images {r.get('images',0)} | Tools {'yes' if r.get('tools') else 'no'}",
+        f"Reuse     {reuse} | Context {_num(r.get('context'))} | Output reserve {_num(r.get('output_budget'))}",
+        f"Live rate PP {pp:>8} | TG {tg:>8} tok/s | TTFT {_rate(r.get('ttft'))}s | {source}",
+    ]
+
+
+def event_lines(s, event_limit=3, pad=False):
+    if event_limit <= 0:
+        return []
+    rows = []
     for e in s["events"][-event_limit:]:
         stamp = datetime.datetime.fromtimestamp(e["time"]).strftime("%H:%M:%S")
-        lines.append(f"{stamp} {e['action']}: {e.get('old') or '-'} → {e.get('new') or '-'} [{e.get('reason') or '-'}]")
-    return "\n".join(lines)
+        rows.append(f"{stamp}  {e['action']:<9} {e.get('old') or '-'} -> {e.get('new') or '-'} [{e.get('reason') or '-'}]")
+    if pad:
+        rows += [""] * (event_limit-len(rows))
+    return rows
 
+
+def render(s, event_limit=5):
+    return "\n".join([selection_line(s), "", "SYSTEM / LATEST REQUEST", *status_lines(s),
+                      "", "RECENT EVENTS", *event_lines(s, event_limit)])
 
 def watch_telemetry(cfg, ctl):
     return render(snapshot(cfg, ctl))

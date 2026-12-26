@@ -18,6 +18,8 @@ import os
 import pathlib
 import re
 import select
+import shutil
+import unicodedata
 import signal
 import socket
 import socketserver
@@ -31,7 +33,7 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
-from router_monitor import Telemetry, ResponseMetrics, snapshot, render
+from router_monitor import Telemetry, ResponseMetrics, snapshot, render, selection_line, status_lines, event_lines
 
 LOG = logging.getLogger("local-llm-router")
 MAX_REQUEST = 32 * 1024 * 1024
@@ -1154,51 +1156,116 @@ def read_choice(cfg, timeout=None):
                         if b"@" <= tail <= b"~":
                             break
                     continue
-            print("Esc" if key == "\x1b" else key if key.isprintable() else "")
+            if timeout is None:
+                print("Esc" if key == "\x1b" else key if key.isprintable() else "")
             return key.lower()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
-def live_choice(cfg):
-    print("Live · 2s refresh · ", end="", flush=True)
-    return read_choice(cfg, timeout=2)
+def refresh_interval(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("refresh interval must be 0.5–300 seconds") from None
+    if not math.isfinite(seconds) or not .5 <= seconds <= 300:
+        raise ValueError("refresh interval must be 0.5–300 seconds")
+    return seconds
 
 
-def menu(cfg, ctl, live=False):
+def menu_rows(cfg, active):
+    rows = [f"{'Use':<8} {'Key':<3} {'Model':<21} {'Context':>7} {'PP/s':>6} {'TG/s':>5} {'Image':<11} {'VRAM':>6} {'Mode':<6}"]
+    for number, ident in sorted(cfg.numbers.items(), key=lambda x: int(x[0])):
+        m = cfg.models[ident]
+        use = str(m.get("purpose", "-"))[:8]
+        ctx = str(m.get("context_label", compact_context(m["context"])))[:7]
+        image = str(m.get("image_label", "Yes" if m["vision"] else "No"))[:11]
+        status = ("Auto" if number in cfg.numbered_profiles else "Fixed") + ("*" if ident == active else "")
+        rows.append(f"{use:<8} {number+'.':<3} {m['name'][:21]:<21} {ctx:>7} {str(m.get('prefill','-'))[:6]:>6} {str(m.get('generation','-'))[:5]:>5} {image:<11} {str(m.get('vram','-'))[:6]:>6} {status:<6}")
+    return rows
+
+
+def clip_row(row, width):
+    # Avoid terminal wrapping, including CJK model labels and terminal controls.
+    out, used = [], 0
+    for ch in str(row):
+        if unicodedata.category(ch).startswith("C"):
+            ch = " "
+        size = 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W","F") else 1
+        if used+size > width:
+            break
+        out.append(ch)
+        used += size
+    return "".join(out)
+
+
+def live_frame(cfg, state, columns, height, interval, notice=""):
+    """Keep the menu and status at constant row offsets; never scroll on refresh."""
+    width = max(1, columns-1)
+    def divider(label):
+        return "-- " + label + " " + "-"*max(0, width-len(label)-4)
+    rows = [selection_line(state), divider("MODELS | configured benchmark PP/TG"),
+            *menu_rows(cfg, state["active"]),
+            "A Custom Auto | X Fixed | 0 Unload | S Suspend | R Resume | Q/Esc Exit",
+            divider("SYSTEM / LATEST REQUEST"), *status_lines(state)]
+    # Reserve a notice row and input row; recent events yield to the menu on short terminals.
+    available = max(0, height-len(rows)-3)
+    if available:
+        rows += [divider("RECENT EVENTS"), *event_lines(state, min(3, available-1), pad=True)]
+    rows += [notice or f"F Refresh | I Interval | auto {interval:g}s | * Active model"]
+    visible = rows[:-1][:max(0,height-3)] + rows[-1:]
+    return "\n".join(clip_row(row,width) for row in visible)
+
+
+def menu(cfg, ctl, live=False, interval=5):
+    if live:
+        print("\x1b[?1049h",end="",flush=True)
+    try:
+        return _menu(cfg, ctl, live, interval)
+    finally:
+        if live:
+            print("\x1b[?1049l",end="",flush=True)
+
+
+def _menu(cfg, ctl, live, interval):
     notice = ""
     while True:
         if live:
-            print("\x1b[H\x1b[J", end="")
+            size = shutil.get_terminal_size((100, 30))
             try:
-                print(render(snapshot(cfg, ctl)))
+                state = snapshot(cfg, ctl)
+                frame = live_frame(cfg, state, size.columns, size.lines, interval, notice)
             except Blocked as exc:
-                print(f"Controller status: {exc}")
-            if notice:
-                print(notice)
-        try:
-            active = ctl.active()
-        except Blocked:
-            active = None
-        if not live:
+                frame = f"Controller status: {exc}"
+            print("\x1b[H\x1b[J"+frame)
+        else:
+            try:
+                active = ctl.active()
+            except Blocked:
+                active = None
             print(f"Selected: {ctl.selected() or 'none'}  |  Active: {active or 'none'}" + ("  |  Suspended" if ctl.recovery() or ctl.old_recovery() else ""))
-        print(f"{'Use':<8} {'Key':<3} {'Model':<21} {'Context':>7} {'PP/s':>6} {'TG/s':>5} {'Image':<11} {'VRAM':>6} {'Mode':<6}")
-        for number, ident in sorted(cfg.numbers.items(), key=lambda x: int(x[0])):
-            m = cfg.models[ident]
-            use = str(m.get("purpose", "-"))[:8]
-            ctx = str(m.get("context_label", compact_context(m["context"])))[:7]
-            image = str(m.get("image_label", "Yes" if m["vision"] else "No"))[:11]
-            status = ("Auto" if number in cfg.numbered_profiles else "Fixed") + ("*" if ident == active else "")
-            print(f"{use:<8} {number+'.':<3} {m['name'][:21]:<21} {ctx:>7} {str(m.get('prefill','-'))[:6]:>6} {str(m.get('generation','-'))[:5]:>5} {image:<11} {str(m.get('vram','-'))[:6]:>6} {status:<6}")
-        print("A Custom Auto  |  X Fixed model  |  0 Unload  |  S Suspend  |  R Resume  |  F Refresh  |  Q / Esc Cancel")
+            print("Configured benchmark rates")
+            print("\n".join(menu_rows(cfg, active)))
+            print("A Custom Auto | X Fixed | 0 Unload | S Suspend | R Resume | F Refresh | Q/Esc Exit")
         try:
-            choice = live_choice(cfg) if live else read_choice(cfg)
+            choice = read_choice(cfg, timeout=interval) if live else read_choice(cfg)
         except (EOFError, KeyboardInterrupt):
             return
         if choice in ("", "q", "esc", "\x1b", "\r", "\n"):
             return
         choice = choice.lower()
         if choice == "f":
+            continue
+        if choice == "i" and live:
+            try:
+                value = input(f"\nRefresh seconds [{interval:g}]: ").strip()
+                if value:
+                    interval = refresh_interval(value)
+                notice = ""
+            except ValueError as exc:
+                notice = str(exc)
+            except (EOFError, KeyboardInterrupt):
+                notice = ""
             continue
         notice = ""
         if choice in ("a","x"):
@@ -1282,6 +1349,7 @@ def main():
     parser.add_argument("model", nargs="?")
     parser.add_argument("--json", action="store_true", help="machine-readable suspend/resume result")
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--interval", type=float, help="live refresh seconds (default: 5; config: monitor_interval)")
     parser.add_argument("--no-wait", action="store_true", help="compatibility; safety preflight remains enforced")
 
     args = parser.parse_args()
@@ -1298,9 +1366,11 @@ def main():
             return 0
         ctl = Controller(cfg)
         if args.action == "menu":
-            menu(cfg, ctl, live=sys.stdin.isatty() and sys.stdout.isatty())
+            menu(cfg, ctl, live=sys.stdin.isatty() and sys.stdout.isatty(),
+                 interval=refresh_interval(args.interval if args.interval is not None else cfg.raw.get("monitor_interval",5)))
         elif args.action == "watch":
-            menu(cfg, ctl, live=sys.stdin.isatty() and sys.stdout.isatty())
+            menu(cfg, ctl, live=sys.stdin.isatty() and sys.stdout.isatty(),
+                 interval=refresh_interval(args.interval if args.interval is not None else cfg.raw.get("monitor_interval",5)))
         elif args.action == "status":
             state = snapshot(cfg, ctl)
             if args.json:

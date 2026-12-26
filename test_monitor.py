@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from router_monitor import Telemetry, ResponseMetrics, snapshot, render, read_state
-from local_llm_router import Controller, Blocked, App, make_server
+from local_llm_router import Controller, Blocked, App, make_server, live_frame, refresh_interval
 import test_router
 import test_selection
 
@@ -69,6 +69,35 @@ class MonitorTests(unittest.TestCase):
             d=read_state(stats.path)["request"]
             self.assertEqual((d["ttft"],d["pp"],d["tg"]),(.25,213,97))
 
+    def test_frame_stays_fixed_when_metrics_and_events_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg=test_selection.SelectionTests.make(self,tmp)
+            state=snapshot(cfg,Controller(cfg),hardware=False)
+            before=live_frame(cfg,state,100,24,5).splitlines()
+            state["request"]={"count":1,"state":"completed","model":"quick","input":876,
+                "output":127,"cached_tokens":41,"observed_pp":4939.6,"observed_tg":152.7,
+                "ttft":.2,"context":131072,"output_budget":1264}
+            state["events"]=[{"time":0,"action":"retry","old":"quick","reason":"x"*200}]*5
+            state["gpu"]=[["GPU","0","22143","24564"]]
+            state["ram"]=(9122611,31142707)
+            state["cache"]={"prefix_entries":1}
+            after=live_frame(cfg,state,100,24,5).splitlines()
+            self.assertEqual(len(before),len(after))
+            for label in ("MODELS","SYSTEM","RECENT EVENTS","Latest","Live rate","F Refresh"):
+                self.assertEqual(next(i for i,line in enumerate(before) if label in line),
+                                 next(i for i,line in enumerate(after) if label in line))
+            self.assertTrue(all(len(line)<100 for line in after))
+            self.assertIn("~4939.6", "\n".join(after))
+            self.assertIn("~ = wall-time estimate", "\n".join(after))
+            self.assertIn("configured benchmark", "\n".join(after))
+            short=live_frame(cfg,state,80,14,5).splitlines()
+            self.assertTrue(all(len(line)<80 for line in short))
+            self.assertIn("F Refresh",short[-1])
+            self.assertEqual(refresh_interval("5"),5)
+            for bad in ("nan","inf","0","301","oops"):
+                with self.assertRaises(ValueError):
+                    refresh_interval(bad)
+
     def test_live_terminal_keeps_menu_after_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp)
@@ -88,11 +117,14 @@ class MonitorTests(unittest.TestCase):
                         except OSError: break
                 self.assertIn(target,buf)
             try:
-                read_until(b"Select: ")
+                read_until(b"auto 5s")
+                os.write(master,b"i")
+                read_until(b"Refresh seconds [5]:")
+                os.write(master,b"1\n")
+                read_until(b"auto 1s")
                 os.write(master,b"2")
                 read_until(b"Selected: auto-power")
                 self.assertIsNone(p.poll())
-                read_until(b"Select: ")
                 os.write(master,b"q")
                 self.assertEqual(p.wait(timeout=5),0)
             finally:
